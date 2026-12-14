@@ -1,33 +1,27 @@
-# Deploys the built site to the VPS over SSH  ← Path A (GitHub Actions)
+# Deploys the built site to the marcxime-com Cloudflare Worker.
 #
 # How it works:
 #   1. On every push to `main` (and manually via "Run workflow"), GitHub
-#      checks out the repo on an ubuntu runner and runs
-#      `npm ci && npm run build`, producing `dist/`.
-#   2. The runner joins your Tailscale tailnet via the official
-#      `tailscale/github-action` — so it can reach the VPS the same way your
-#      laptop does (over the tunnel, at its Tailscale address). No public
-#      SSH port is exposed.
-#   3. The runner logs into the VPS over SSH and rsyncs `dist/` into the web
-#      root that nginx serves for marcxime.com.
+#      checks out the repo on an ubuntu runner and runs `npm ci && npm run build`,
+#      producing `dist/` (including `_headers`, copied from `public/`).
+#   2. The runner deploys `dist/` to the `marcxime-com` Worker with
+#      `wrangler deploy`. The Worker owns the Custom Domain `marcxime.com`, so
+#      the site is live as soon as the deploy finishes.
 #
-# ⚠️ One-time VPS prep (the SSH user must be able to write the web root):
-#     sudo mkdir -p /var/www/marcxime
-#     sudo chown -R marc:marc /var/www/marcxime
+# Secrets required (repo → Settings → Secrets and variables → Actions):
+#   CLOUDFLARE_API_TOKEN   — API token with Workers Scripts: Edit and
+#                            Zone → Workers Routes: Edit on the marcxime.com zone
+#   CLOUDFLARE_ACCOUNT_ID  — e41e9a77737b67000d04388fa66aa44c
 #
-# Secrets required (repo  →  Settings  →  Secrets and variables  →  Actions):
-#   TAILSCALE_OAUTH_CLIENT_ID      — OAuth client ID   (from Tailscale admin)
-#   TAILSCALE_OAUTH_CLIENT_SECRET  — OAuth client secret
-#   VPS_USER     = marc
-#   VPS_HOST     = 100.118.128.68  (VPS Tailscale address, reachable once the
-#                                   runner is on your tailnet)
-#   VPS_PORT     = 22
-#   VPS_WEBROOT  = /var/www/marcxime
-#   VPS_SSH_KEY  = SSH PRIVATE key; public half in the deploy user's
-#                  ~/.ssh/authorized_keys on the VPS
-#
-# Creating the Tailscale OAuth client: see DEPLOY-GUIDE.md "Path A".
-# The "clone + build on the VPS" alternative is there too (Path B).
+# ── ROLLBACK PATH (kept until the VPS is decommissioned) ──────────────────────
+# The old VPS deploy is still possible: the VPS still runs nginx with the
+# marcxime vhost at /var/www/marcxime, and the old secrets (VPS_*, TAILSCALE_*)
+# remain in repo settings. To roll back:
+#   1. Remove the Custom Domain from the Worker (or redeploy without `routes`).
+#   2. Re-create the proxied A record `marcxime.com` → 46.62.196.199.
+#   3. Restore this workflow from git history (`git log -- .github/workflows/deploy.yml`)
+#      and re-run it to repopulate the VPS webroot.
+# Full procedure: ~/Projects/Commercial/vps-snapshot/MIGRATION-RUNBOOK.md §7.
 
 name: Deploy
 
@@ -35,6 +29,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: true
 
 jobs:
   build-and-deploy:
@@ -55,23 +53,8 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Connect runner to Tailscale tailnet
-        uses: tailscale/github-action@v3
-        with:
-          oauth-client-id: ${{ secrets.TAILSCALE_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TAILSCALE_OAUTH_CLIENT_SECRET }}
-          tags: tag:ci
-
-      - name: Deploy static files to VPS
-        run: |
-          eval "$(ssh-agent -s)"
-          echo "${{ secrets.VPS_SSH_KEY }}" | ssh-add -
-
-          SSH_TARGET="${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}"
-          SSH_CMD="ssh -p ${{ secrets.VPS_PORT }} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15"
-          WEBROOT="${{ secrets.VPS_WEBROOT }}"
-
-          # --delete keeps the webroot in sync with dist, but .well-known holds
-          # server-owned files (security.txt) that the deploy user cannot
-          # remove; excluding it keeps the sync green.
-          rsync -avz --delete --exclude='/.well-known/' -e "$SSH_CMD" dist/ "$SSH_TARGET":"$WEBROOT"/
+      - name: Deploy to Cloudflare Workers
+        run: npx wrangler deploy --config wrangler.jsonc
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
